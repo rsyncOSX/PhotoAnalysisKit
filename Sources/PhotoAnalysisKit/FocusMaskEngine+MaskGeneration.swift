@@ -9,6 +9,9 @@ extension FocusMaskEngine {
         config: SharpnessConfiguration
     ) -> CIImage? {
         var detailConfig = config
+        if config.noiseCompensation == .measured, config.measuredNoiseSigma == nil {
+            detailConfig.measuredNoiseSigma = estimateNoiseSigma(in: image, context: sharedContext)
+        }
         detailConfig.preBlurRadius = max(0.35, config.preBlurRadius * 0.52)
         return buildAmplifiedLaplacian(from: image, config: detailConfig, nativeMask: true)
     }

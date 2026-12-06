@@ -239,9 +239,12 @@ extension FocusMaskEngine {
 
     // MARK: - Numeric helpers
 
-    /// p90–p97 band mean relative to the p20 noise floor, penalized when fewer
-    /// than 6% of pixels land in the band (sparse edges → likely out-of-focus).
+    /// p90–p97 band mean relative to the p20 noise floor.
     /// At least two samples are required to measure variation.
+    ///
+    /// Earlier versions multiplied by a density factor meant to penalise sparse
+    /// bands (< 6 % of pixels). The p90–p97 band always holds at least ~7 % of the
+    /// samples by construction, so that factor was always 1.0 and was removed.
     nonisolated static func robustTailScore(_ samples: [Float]) -> Float? {
         guard samples.count >= 2 else { return nil }
         guard samples.allSatisfy(\.isFinite) else {
@@ -299,10 +302,7 @@ extension FocusMaskEngine {
         }
         guard cnt > 0 else { return max(0, p90 - p20) }
 
-        let bandMean = sum / Float(cnt)
-        let densityFactor = min(1.0, (Float(cnt) / Float(samples.count)) / 0.06)
-
-        return bandMean * densityFactor
+        return sum / Float(cnt)
     }
 
     /// Finds one exact order statistic without fully sorting the sample buffer.
@@ -420,6 +420,9 @@ extension FocusMaskEngine {
         let afScore: Float?
         let afCenterScore: Float?
         let afNeighborhoodScore: Float?
+        let afRobustScore: Float?
+        let focusRatio: Float?
+        let measuredNoiseSigma: Float?
         let afLocalPatchScore: Float?
         let subjectInteriorPatchScore: Float?
         let localDetailScore: Float?
@@ -466,6 +469,7 @@ extension FocusMaskEngine {
                 winningRegion: analysis.evidenceRegion,
                 afCenterScore: analysis.afCenterScore,
                 afNeighborhoodScore: analysis.afNeighborhoodScore,
+                afRobustScore: analysis.afRobustScore,
                 scoringAFLocalPatchScore: analysis.afLocalPatchScore,
                 scoringSubjectInteriorPatchScore: analysis.subjectInteriorPatchScore,
                 scoringLocalDetailScore: analysis.localDetailScore,
@@ -473,6 +477,8 @@ extension FocusMaskEngine {
                 winningSaliencyRect: analysis.saliencySelection.winningRegion,
                 saliencySelectionReason: analysis.saliencySelection.reason,
             ),
+            focusRatio: analysis.focusRatio,
+            measuredNoiseSigma: analysis.measuredNoiseSigma,
         )
     }
 
@@ -581,8 +587,10 @@ extension FocusMaskEngine {
         saliencyDetection: SaliencyDetection,
         afPoint: CGPoint?,
         context: CIContext,
-        config: SharpnessConfiguration,
+        config unresolvedConfig: SharpnessConfiguration,
     ) -> SharpnessAnalysis? {
+        guard !Task.isCancelled else { return nil }
+        let config = Self.resolvingMeasuredNoise(in: unresolvedConfig, image: inputImage, context: context)
         guard !Task.isCancelled else { return nil }
         guard let rawBoosted = buildScoringLaplacian(from: inputImage, config: config) else { return nil }
         let boosted = rawBoosted
@@ -757,6 +765,30 @@ extension FocusMaskEngine {
             }
         }
 
+        // Median of nine overlapping AF-centre patches (centre ± one radius). One
+        // 0.025-radius patch holds only a few dozen p90–p97 pixels, so a 1 % AF
+        // jitter can reorder a burst; the median over ~4× the area is steadier
+        // while staying local to the AF point.
+        var afRobustScore: Float?
+        if let afPoint, config.afCenterRegionRadius > 0 {
+            let step = CGFloat(config.afCenterRegionRadius)
+            var patchScores: [Float] = []
+            for dy in [-step, 0, step] {
+                for dx in [-step, 0, step] {
+                    let shifted = CGPoint(x: afPoint.x + dx, y: afPoint.y + dy)
+                    guard let region = Self.afUnitRegion(afPoint: shifted, radius: config.afCenterRegionRadius) else { continue }
+                    let a = analyzeRegion(region)
+                    if a.samples.count >= 16, let score = Self.robustTailScore(a.samples) {
+                        patchScores.append(score)
+                    }
+                }
+            }
+            if patchScores.count >= 5 {
+                patchScores.sort()
+                afRobustScore = patchScores[patchScores.count / 2]
+            }
+        }
+
         func bestLocalPatchScore(in unitRegion: CGRect?, visualRegion: FocusEvidenceRegion) -> Float? {
             guard !Task.isCancelled,
                   let rect = Self.pixelRect(from: unitRegion, in: extent)
@@ -800,6 +832,15 @@ extension FocusMaskEngine {
         // Prefer AF analysis for micro-contrast / silhouette because the AF region is
         // usually tighter than the Vision salient union.
         let effectiveAnalysis = afAnalysis ?? salientAnalysis
+
+        let insetFrame = CGRect(
+            x: CGFloat(inset), y: CGFloat(inset),
+            width: max(1 - 2 * CGFloat(inset), 0), height: max(1 - 2 * CGFloat(inset), 0),
+        )
+        let focusRatioRegion = Self.afScoringRegion(afPoint: afPoint, radius: config.afNeighborhoodRegionRadius)
+            ?? salientRegion
+            ?? insetFrame
+        let focusRatio = Self.focusRatio(in: focusRatioRegion, image: inputImage, config: config, context: context)
 
         // Soft blur gate: subject-region σ below blurGateLow → multiplier 0.20,
         // above blurGateHigh → 1.0, linearly ramped in between. Replaces an earlier
@@ -872,6 +913,9 @@ extension FocusMaskEngine {
             afScore: afScore,
             afCenterScore: afCenterScore,
             afNeighborhoodScore: afNeighborhoodScore,
+            afRobustScore: afRobustScore,
+            focusRatio: focusRatio,
+            measuredNoiseSigma: config.noiseCompensation == .measured ? config.measuredNoiseSigma : nil,
             afLocalPatchScore: afLocalPatchScore,
             subjectInteriorPatchScore: subjectInteriorPatchScore,
             localDetailScore: localBlend.localDetailScore,
@@ -886,6 +930,52 @@ extension FocusMaskEngine {
             ),
             saliencySelection: saliencySelection,
         )
+    }
+
+    /// Gain-invariant focus ratio `1 − E(2s) / E(s)` over `unitRegion`
+    /// (Vision coordinates, y up). `E` is the robust-tail Laplacian energy after a
+    /// pre-blur of scale `s`, the fine-detail scale used by scoring. A uniform gain
+    /// (exposure, contrast) scales both energies alike and cancels; an in-focus
+    /// edge loses more energy to the extra blur than an already soft one, so the
+    /// ratio falls with defocus. Returns nil for regions with no measurable detail.
+    nonisolated static func focusRatio(
+        in unitRegion: CGRect,
+        image: CIImage,
+        config: SharpnessConfiguration,
+        context: CIContext,
+    ) -> Float? {
+        guard !Task.isCancelled,
+              let rect = pixelRect(from: unitRegion, in: image.extent),
+              Int(rect.width) * Int(rect.height) >= 64
+        else { return nil }
+
+        var fineConfig = config
+        fineConfig.energyMultiplier = SharpnessConfiguration.stableScoringEnergyMultiplier
+        fineConfig.preBlurRadius = max(0.35, config.preBlurRadius * 0.58)
+        var coarseConfig = fineConfig
+        coarseConfig.preBlurRadius = fineConfig.preBlurRadius * 2
+
+        func energy(_ configuration: SharpnessConfiguration) -> Float? {
+            guard let laplacian = buildAmplifiedLaplacian(from: image, config: configuration) else { return nil }
+            let width = Int(rect.width)
+            let height = Int(rect.height)
+            var values = [Float](repeating: 0, count: width * height)
+            context.render(
+                laplacian,
+                toBitmap: &values,
+                rowBytes: width * MemoryLayout<Float>.size,
+                bounds: rect,
+                format: .Rf,
+                colorSpace: nil,
+            )
+            guard !Task.isCancelled else { return nil }
+            return robustTailScore(values.filter(\.isFinite))
+        }
+
+        guard let fine = energy(fineConfig), fine > 1e-4,
+              let coarse = energy(coarseConfig)
+        else { return nil }
+        return min(max(1 - coarse / fine, 0), 1)
     }
 
     /// ISO→blur multiplier. Piecewise-linear: flat below ISO 800 (A1 / A1 II base is
@@ -908,9 +998,98 @@ extension FocusMaskEngine {
         }
     }
 
+    /// Noise σ below which no extra pre-blur is applied (≈ one 8-bit level).
+    nonisolated static let measuredNoiseFloorSigma: Float = 0.004
+    /// Noise σ at which the pre-blur reaches the same 2.2 cap as the ISO table.
+    nonisolated static let measuredNoiseCeilingSigma: Float = 0.020
+
+    /// Measured-noise → blur multiplier, in the same [1.0, 2.2] range as
+    /// `isoScalingFactor(iso:)`. Linear between the floor and ceiling σ. The two
+    /// break points are first estimates and need calibration on real bursts.
+    nonisolated static func noiseScalingFactor(sigma: Float) -> Float {
+        guard sigma.isFinite else { return 1.0 }
+        let span = measuredNoiseCeilingSigma - measuredNoiseFloorSigma
+        let t = min(max((sigma - measuredNoiseFloorSigma) / span, 0), 1)
+        return 1.0 + t * 1.2
+    }
+
+    /// Estimates additive noise σ (sRGB units, 0…1) from the image itself.
+    ///
+    /// Immerkær's mask `[1 −2 1; −2 4 −2; 1 −2 1]` cancels smooth structure and
+    /// leaves noise with standard deviation 6σ. Edges and texture still leak
+    /// through, so σ is taken from the 25th percentile of |response| — for pure
+    /// Gaussian noise that is 0.3186 · 6σ — rather than the mean, which keeps a
+    /// textured, clean frame from reading as noisy. The estimate runs on the
+    /// image at native resolution (downsampling would average the noise away).
+    nonisolated static func estimateNoiseSigma(in image: CIImage, context: CIContext) -> Float? {
+        let extent = image.extent.integral
+        guard extent.width >= 8, extent.height >= 8, extent.width.isFinite, extent.height.isFinite else { return nil }
+
+        let luma = CIFilter.colorMatrix()
+        luma.inputImage = image
+        let weights = CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0)
+        luma.rVector = weights
+        luma.gVector = weights
+        luma.bVector = weights
+        luma.aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
+
+        let convolution = CIFilter.convolution3X3()
+        convolution.inputImage = luma.outputImage?.clampedToExtent()
+        convolution.weights = CIVector(values: [1, -2, 1, -2, 4, -2, 1, -2, 1], count: 9)
+        convolution.bias = 0
+        guard let response = convolution.outputImage else { return nil }
+
+        // Skip a 2 px border so the clamped edge cannot add structure.
+        let bounds = extent.insetBy(dx: 2, dy: 2)
+        let width = Int(bounds.width)
+        let height = Int(bounds.height)
+        guard width > 0, height > 0 else { return nil }
+        var values = [Float](repeating: 0, count: width * height)
+        context.render(
+            response,
+            toBitmap: &values,
+            rowBytes: width * MemoryLayout<Float>.size,
+            bounds: bounds,
+            format: .Rf,
+            colorSpace: nil,
+        )
+        guard !Task.isCancelled else { return nil }
+
+        var magnitudes = values.compactMap { $0.isFinite ? abs($0) : nil }
+        guard magnitudes.count >= 16 else { return nil }
+        let index = magnitudes.count / 4
+        let p25 = selectOrderStatistic(in: &magnitudes, at: index, within: 0 ... (magnitudes.count - 1))
+        return p25 / (6 * 0.3186)
+    }
+
+    /// Measures image noise once when `noiseCompensation` is `.measured`, so
+    /// every Laplacian pass of one analysis uses the same pre-blur.
+    nonisolated static func resolvingMeasuredNoise(
+        in config: SharpnessConfiguration,
+        image: CIImage,
+        context: CIContext,
+    ) -> SharpnessConfiguration {
+        guard config.noiseCompensation == .measured, config.measuredNoiseSigma == nil else { return config }
+        var resolved = config
+        resolved.measuredNoiseSigma = estimateNoiseSigma(in: image, context: context) ?? 0
+        return resolved
+    }
+
+    /// Pre-blur multiplier for noise: the EXIF ISO table, or the measured-noise
+    /// mapping when `noiseCompensation` is `.measured`.
+    nonisolated static func noiseBlurFactor(for config: SharpnessConfiguration) -> Float {
+        switch config.noiseCompensation {
+        case .exifISO:
+            isoScalingFactor(iso: config.iso)
+        case .measured:
+            noiseScalingFactor(sigma: config.measuredNoiseSigma ?? 0)
+        }
+    }
+
     /// Edge-energy pipeline shared by both the mask overlay and the scalar score:
-    /// 1. Gaussian pre-blur, radius = `preBlurRadius · isoFactor · resFactor · blurDamp`.
-    ///    * `isoFactor` ∈ [1.0, 2.2] — see `isoScalingFactor(iso:)`.
+    /// 1. Gaussian pre-blur, radius = `preBlurRadius · noiseFactor · resFactor · blurDamp`.
+    ///    * `noiseFactor` ∈ [1.0, 2.2] — `isoScalingFactor(iso:)` or, with
+    ///      `.measured` noise compensation, `noiseScalingFactor(sigma:)`.
     ///    * `resFactor = clamp(sqrt(max(width, 512) / 512), 1, 3)` — longer sides get
     ///      proportionally more blur so edge detail is sampled at a comparable scale
     ///      regardless of thumbnail resolution.
@@ -925,7 +1104,7 @@ extension FocusMaskEngine {
 
     nonisolated static func buildAmplifiedLaplacian(from image: CIImage, config: SharpnessConfiguration, nativeMask: Bool = false) -> CIImage? {
         guard !Task.isCancelled else { return nil }
-        let isoFactor = Self.isoScalingFactor(iso: config.iso)
+        let isoFactor = Self.noiseBlurFactor(for: config)
         let resFactor: Float = nativeMask ? 1 : Self.resolutionScalingFactor(for: image.extent)
         // Landscape (deep DoF) damps the combined ISO × resolution blur so the whole-
         // frame edge energy isn't smoothed away before the Laplacian fires.

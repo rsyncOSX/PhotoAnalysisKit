@@ -141,6 +141,10 @@ public struct FocusEvidence: Equatable, Sendable {
     public nonisolated let winningRegion: FocusEvidenceRegion
     public nonisolated let afCenterScore: Float?
     public nonisolated let afNeighborhoodScore: Float?
+    /// Median robust-tail score of nine overlapping AF-centre-sized patches
+    /// around the AF point. Covers about four times the AF-centre area and is
+    /// far less sensitive to which few pixels land in one small patch.
+    public nonisolated var afRobustScore: Float?
     public nonisolated var effectiveVisualThreshold: Float?
     public nonisolated var maskCoverage: Float?
     /// Retained for source compatibility. Newly rendered masks never relax the cutoff.
@@ -165,6 +169,7 @@ public struct FocusEvidence: Equatable, Sendable {
         winningRegion: FocusEvidenceRegion,
         afCenterScore: Float? = nil,
         afNeighborhoodScore: Float? = nil,
+        afRobustScore: Float? = nil,
         effectiveVisualThreshold: Float? = nil,
         maskCoverage: Float? = nil,
         relaxedForVisibility: Bool = false,
@@ -187,6 +192,7 @@ public struct FocusEvidence: Equatable, Sendable {
         self.winningRegion = winningRegion
         self.afCenterScore = afCenterScore
         self.afNeighborhoodScore = afNeighborhoodScore
+        self.afRobustScore = afRobustScore
         self.effectiveVisualThreshold = effectiveVisualThreshold
         self.maskCoverage = maskCoverage
         self.relaxedForVisibility = relaxedForVisibility
@@ -220,6 +226,16 @@ public struct SharpnessBreakdown: Equatable, Sendable {
     public var focusMaskRegionSource: FocusMaskRegionSource?
     public var focusMaskVisualThreshold: Float?
     public var focusEvidence: FocusEvidence?
+    /// Gain-invariant focus measure in 0…1 over the subject region (AF
+    /// neighbourhood, else the winning saliency region, else the inner frame):
+    /// `1 − E(2s) / E(s)`, where `E` is the robust-tail Laplacian energy after a
+    /// pre-blur of scale `s`. Exposure and contrast scale both energies equally
+    /// and cancel; defocus raises the ratio. Higher is sharper. Compare within
+    /// one burst only.
+    public var focusRatio: Float?
+    /// Noise σ (0…1 sRGB units) measured in the decoded image when
+    /// `noiseCompensation` is `.measured`; nil otherwise.
+    public var measuredNoiseSigma: Float?
 
     public init(
         finalScore: Float,
@@ -232,7 +248,9 @@ public struct SharpnessBreakdown: Equatable, Sendable {
         focusFailureKind: FocusFailureKind,
         focusMaskRegionSource: FocusMaskRegionSource? = nil,
         focusMaskVisualThreshold: Float? = nil,
-        focusEvidence: FocusEvidence? = nil
+        focusEvidence: FocusEvidence? = nil,
+        focusRatio: Float? = nil,
+        measuredNoiseSigma: Float? = nil
     ) {
         self.finalScore = finalScore
         self.globalScore = globalScore
@@ -245,5 +263,7 @@ public struct SharpnessBreakdown: Equatable, Sendable {
         self.focusMaskRegionSource = focusMaskRegionSource
         self.focusMaskVisualThreshold = focusMaskVisualThreshold
         self.focusEvidence = focusEvidence
+        self.focusRatio = focusRatio
+        self.measuredNoiseSigma = measuredNoiseSigma
     }
 }

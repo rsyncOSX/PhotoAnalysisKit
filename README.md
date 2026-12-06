@@ -40,6 +40,32 @@ let result = await analyzer.analyze(input)
 print(result.breakdown?.finalScore as Any)
 ```
 
+### Comparing frames in a burst
+
+`finalScore` is an absolute edge-energy measure. It rises with exposure and
+contrast as well as focus, and it is not comparable across different scenes.
+For ranking frames of the same scene, the breakdown also reports:
+
+- `focusRatio` — `1 − E(2s) / E(s)` over the subject region (AF neighbourhood,
+  else the saliency region, else the frame), where `E` is the robust-tail
+  Laplacian energy after a pre-blur of scale `s`. Exposure and contrast cancel
+  out; defocus lowers it. Range 0…1, higher is sharper.
+- `focusEvidence.afRobustScore` — the median score of nine overlapping
+  AF-centre patches around the AF point. Steadier than `afCenterScore` when the
+  AF point jitters by a few pixels between frames.
+
+Rank within a burst only, and normalise by the burst's best frame rather than
+by catalog-wide values.
+
+### Noise compensation
+
+The pre-blur that suppresses noise is scaled by an EXIF ISO table by default
+(`noiseCompensation = .exifISO`), so identical pixels tagged with a higher ISO
+score lower. Set `noiseCompensation = .measured` to scale it by noise measured
+in the decoded image instead; the EXIF ISO is then ignored and the measured σ is
+reported as `breakdown.measuredNoiseSigma`. The σ→blur mapping (no extra blur
+at σ ≤ 0.004, the full 2.2× at σ ≥ 0.020) is a first estimate and should be calibrated on real bursts before it becomes the default.
+
 ## Sharpness configuration and cache identity
 
 PhotoAnalysisKit owns the numeric tuning applied by `SharpnessPreset` and

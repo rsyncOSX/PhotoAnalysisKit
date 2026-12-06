@@ -10,10 +10,11 @@ import Foundation
 /// keys.
 public struct SharpnessAnalysisDescriptor: Codable, Equatable, Sendable {
     /// Encoding shape for this descriptor.
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
 
-    /// Scalar sharpness implementation revision.
-    public static let currentAlgorithmVersion = 7
+    /// Scalar sharpness implementation revision. 8 adds `focusRatio`,
+    /// `measuredNoiseSigma` and `FocusEvidence.afRobustScore`.
+    public static let currentAlgorithmVersion = 8
 
     /// Revision of the ISO-derived pre-blur scaling curve.
     public static let currentISOScalingPolicyVersion = 1
@@ -29,6 +30,8 @@ public struct SharpnessAnalysisDescriptor: Codable, Equatable, Sendable {
     /// Configured fallbacks. These fields are absent in schema version 1.
     public let fallbackISO: Int?
     public let fallbackApertureHint: SharpnessConfiguration.ApertureHint?
+    /// Absent before schema version 3, which always used `.exifISO`.
+    public let noiseCompensation: SharpnessConfiguration.NoiseCompensation?
     public let preBlurRadius: Float
     public let borderInsetFraction: Float
     public let salientWeight: Float
@@ -55,6 +58,7 @@ public struct SharpnessAnalysisDescriptor: Codable, Equatable, Sendable {
         self.apertureHintPolicyVersion = apertureHintPolicyVersion
         self.fallbackISO = configuration.iso
         self.fallbackApertureHint = configuration.apertureHint
+        self.noiseCompensation = configuration.noiseCompensation
         self.preBlurRadius = configuration.preBlurRadius
         self.borderInsetFraction = configuration.borderInsetFraction
         self.salientWeight = configuration.salientWeight

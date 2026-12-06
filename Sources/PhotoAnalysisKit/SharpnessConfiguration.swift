@@ -21,11 +21,33 @@ public struct SharpnessConfiguration: Sendable {
         }
     }
 
+    /// How the noise-reduction pre-blur is scaled.
+    public enum NoiseCompensation: String, Codable, Equatable, Sendable {
+        /// Scale by an EXIF ISO lookup table (`isoScalingFactor(iso:)`). Two frames
+        /// with identical pixels but different ISO tags score differently.
+        case exifISO
+        /// Scale by noise measured in the decoded image itself. The EXIF ISO is
+        /// ignored, so identical pixels always score identically. The σ→blur
+        /// mapping is a first estimate and has not been calibrated on real bursts.
+        case measured
+
+        public nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.rawValue == rhs.rawValue
+        }
+    }
+
     public var preBlurRadius: Float = 1.92
     /// ISO at capture time. Used to scale preBlurRadius upward at high ISO
     /// where noise would otherwise cause the Laplacian to fire on noise rather
-    /// than real edges. Default 400 (no adaptation).
+    /// than real edges. Default 400 (no adaptation). Ignored when
+    /// `noiseCompensation` is `.measured`.
     public var iso: Int = 400
+    /// Source of the noise-reduction pre-blur scaling. Default `.exifISO`
+    /// preserves historical scores.
+    public var noiseCompensation: NoiseCompensation = .exifISO
+    /// Noise σ measured once per image so every Laplacian pass of one analysis
+    /// shares it. Set internally; not part of equality or cache identity.
+    var measuredNoiseSigma: Float?
     /// Fixed overlay cutoff in edge-energy units. Set this to the calibration result
     /// to use the same cutoff across images. Effective range: 0.01–0.95.
     public var threshold: Float = 0.46
@@ -159,6 +181,7 @@ extension SharpnessConfiguration: Equatable {
     public nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.preBlurRadius == rhs.preBlurRadius
             && lhs.iso == rhs.iso
+            && lhs.noiseCompensation == rhs.noiseCompensation
             && lhs.threshold == rhs.threshold
             && lhs.dilationRadius == rhs.dilationRadius
             && lhs.energyMultiplier == rhs.energyMultiplier
