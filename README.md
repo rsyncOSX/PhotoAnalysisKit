@@ -13,6 +13,9 @@ The checked-in `default.metallib` is built from `Kernels.ci.metal` because
 command-line SwiftPM copies Metal source resources but does not compile them.
 After editing the kernel, regenerate it with `Tools/build_metallib.sh`.
 
+To compare two revisions of the kit on a folder of your own photos, use
+[`Tools/CatalogEvaluation`](Tools/CatalogEvaluation/README.md).
+
 ## Requirements
 
 - macOS 26 or newer
